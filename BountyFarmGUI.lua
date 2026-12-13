@@ -26,7 +26,6 @@ end
 ----------------------------------------------------------------------
 local CFG = {
     Farm            = false,
-    -- targeting
     TargetMode      = "Nearest",   -- Nearest | Highest bounty | Lowest HP
     MinBounty       = 0,
     MinLevel        = 0,
@@ -35,31 +34,27 @@ local CFG = {
     SkipSafeZone    = true,
     TargetTimeout   = 25,
     NoDamageTimeout = 6,
-    -- movement
     TweenSpeed      = 280,
     BehindOffset    = 4,
     HeightOffset    = 1,
-    -- combo
     SkillRange      = 70,
     ComboGap        = 0.12,
     HoldTime        = 0.15,
     ComboPause      = 0.35,
     CheckCooldown   = false,
-    -- survival
     FleeHealthPct   = 35,
     ResumeHealthPct = 85,
     FleeHeight      = 400,
     HopWhenEmpty    = true,
     HopDelay        = 6,
-    -- aimbot
+    AutoPvP         = true,
     Aimbot          = false,
-    AimHold         = true,        -- only while holding right mouse
+    AimHold         = true,
     AimPredict      = true,
     ShowFOV         = true,
     AimFOV          = 160,
     AimSmooth       = 0.25,
     AimPart         = "HumanoidRootPart",
-    -- player
     Speed           = false,
     SpeedValue      = 40,
     Jump            = false,
@@ -85,7 +80,7 @@ local VALID_KEY   = { Z = true, X = true, C = true, V = true, F = true, M1 = tru
 ----------------------------------------------------------------------
 local running = true
 local conns = {}
-local UI = {}                     -- hooks filled in by the GUI section
+local UI = {}
 local target, targetAt = nil, 0
 local blacklist = {}
 local kills = 0
@@ -186,7 +181,10 @@ local function refreshSafeParts()
     local sz = wo and wo:FindFirstChild("SafeZones")
     if sz then
         for _, part in ipairs(sz:GetChildren()) do
-            if part:IsA("BasePart") then safeParts[#safeParts + 1] = part end
+            -- oversized parts would mark whole islands as safe, so ignore them
+            if part:IsA("BasePart") and part.Size.X < 800 and part.Size.Z < 800 then
+                safeParts[#safeParts + 1] = part
+            end
         end
     end
 end
@@ -205,43 +203,54 @@ local function inSafeZone(r)
 end
 
 local function valid(p)
-    if not p or p == lp then return false end
-    if blacklist[p] and blacklist[p] > os.clock() then return false end
+    if not p or p == lp then return false, "self" end
+    if blacklist[p] and blacklist[p] > os.clock() then return false, "dropped" end
     local c = p.Character
-    if not (c and alive(c)) then return false end
+    if not (c and alive(c)) then return false, "dead" end
     local r = hrp(c)
-    if not r then return false end
-    if c:FindFirstChildOfClass("ForceField") then return false end
-    if inSafeZone(r) then return false end
+    if not r then return false, "dead" end
+    if c:FindFirstChildOfClass("ForceField") then return false, "protected" end
+    if inSafeZone(r) then return false, "safe zone" end
     local lvl = levelOf(p)
-    if lvl < CFG.MinLevel or lvl > CFG.MaxLevel then return false end
+    if lvl < CFG.MinLevel or lvl > CFG.MaxLevel then return false, "level" end
     if CFG.MinBounty > 0 then
         local b = bountyOf(p)
-        if b and b < CFG.MinBounty then return false end
+        if b and b < CFG.MinBounty then return false, "low bounty" end
     end
-    if CFG.SkipAllies and p.Team and p.Team == lp.Team and p.Team.Name == "Marines" then return false end
+    if CFG.SkipAllies and p.Team and p.Team == lp.Team and p.Team.Name == "Marines" then return false, "ally" end
     return true
 end
 
+local lastWhy = ""
 local function pickTarget()
     local me = hrp(char())
     if not me then return end
     local best, bestScore
+    local why, seen = {}, 0
     for _, p in ipairs(Players:GetPlayers()) do
-        if valid(p) then
-            local r = hrp(p.Character)
-            local dist = (r.Position - me.Position).Magnitude
-            local score
-            if CFG.TargetMode == "Highest bounty" then
-                score = -(bountyOf(p) or 0) + dist / 1e6
-            elseif CFG.TargetMode == "Lowest HP" then
-                score = hum(p.Character).Health + dist / 1e4
+        if p ~= lp then
+            seen += 1
+            local ok, reason = valid(p)
+            if ok then
+                local r = hrp(p.Character)
+                local dist = (r.Position - me.Position).Magnitude
+                local score
+                if CFG.TargetMode == "Highest bounty" then
+                    score = -(bountyOf(p) or 0) + dist / 1e6
+                elseif CFG.TargetMode == "Lowest HP" then
+                    score = hum(p.Character).Health + dist / 1e4
+                else
+                    score = dist
+                end
+                if not bestScore or score < bestScore then best, bestScore = p, score end
             else
-                score = dist
+                why[reason] = (why[reason] or 0) + 1
             end
-            if not bestScore or score < bestScore then best, bestScore = p, score end
         end
     end
+    local parts = {}
+    for k, n in pairs(why) do parts[#parts + 1] = n .. " " .. k end
+    lastWhy = (seen == 0) and "no other players in server" or (seen .. " players: " .. table.concat(parts, ", "))
     return best
 end
 
@@ -802,6 +811,9 @@ end
 
 -- More page
 do
+    section(pMore, "pvp")
+    toggle(pMore, "Auto-enable PvP", "AutoPvP")
+
     section(pMore, "survival")
     slider(pMore, "Flee below HP %", "FleeHealthPct", 5, 90, 5)
     slider(pMore, "Resume at HP %", "ResumeHealthPct", 20, 100, 5)
@@ -832,6 +844,29 @@ table.insert(conns, minBtn.MouseButton1Click:Connect(function()
     main.Size = minimized and UDim2.fromOffset(540, 40) or UDim2.fromOffset(540, 380)
     minBtn.Text = minimized and "+" or "-"
 end))
+
+----------------------------------------------------------------------
+-- Auto PvP
+----------------------------------------------------------------------
+-- FILL: Blox Fruits toggles PvP through the CommF_ remote. If a patch renames it, edit here.
+local function enablePvp()
+    pcall(function()
+        local rem = game:GetService("ReplicatedStorage"):WaitForChild("Remotes", 3)
+        local comm = rem and rem:WaitForChild("CommF_", 3)
+        if comm then comm:InvokeServer("EnablePvp") end
+    end)
+end
+
+task.spawn(function()
+    local last = 0
+    while running do
+        task.wait(1)
+        if CFG.AutoPvP and CFG.Farm and os.clock() - last > 20 then
+            last = os.clock()
+            enablePvp()
+        end
+    end
+end)
 
 ----------------------------------------------------------------------
 -- Aimbot, player mods, ESP, bounty readout
@@ -976,7 +1011,7 @@ task.spawn(function()
 
         if not target then
             setTargetText("none")
-            setStatus("Searching")
+            setStatus("Searching - " .. lastWhy)
             emptySince = emptySince or os.clock()
             if CFG.HopWhenEmpty and os.clock() - emptySince > CFG.HopDelay then
                 hop()
