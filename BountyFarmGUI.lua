@@ -42,10 +42,11 @@ local CFG = {
     HoldTime        = 0.15,
     ComboPause      = 0.35,
     CheckCooldown   = false,
+    InputMode       = "VIM",       -- VIM | keypress (use keypress if VIM input is blocked)
     FleeHealthPct   = 35,
     ResumeHealthPct = 85,
     FleeHeight      = 400,
-    HopWhenEmpty    = true,
+    HopWhenEmpty    = false,
     HopDelay        = 6,
     AutoPvP         = true,
     Aimbot          = false,
@@ -278,13 +279,22 @@ end
 ----------------------------------------------------------------------
 -- Input + combo execution
 ----------------------------------------------------------------------
+local VK = { Z = 0x5A, X = 0x58, C = 0x43, V = 0x56, F = 0x46 }
+
 local function pressKey(k, hold)
-    VIM:SendKeyEvent(true, k, false, game)
-    task.wait(hold or CFG.HoldTime)
-    VIM:SendKeyEvent(false, k, false, game)
+    if CFG.InputMode == "keypress" and keypress and keyrelease and VK[k.Name] then
+        keypress(VK[k.Name])
+        task.wait(hold or CFG.HoldTime)
+        keyrelease(VK[k.Name])
+    else
+        VIM:SendKeyEvent(true, k, false, game)
+        task.wait(hold or CFG.HoldTime)
+        VIM:SendKeyEvent(false, k, false, game)
+    end
 end
 
 local function aimAt(part)
+    if CFG.InputMode ~= "VIM" then return end -- the camera is already locked on the target
     local pos = part.Position
     if CFG.AimPredict then pos = pos + part.AssemblyLinearVelocity * 0.08 end
     local v, on = getCam():WorldToViewportPoint(pos)
@@ -292,6 +302,10 @@ local function aimAt(part)
 end
 
 local function click()
+    if CFG.InputMode == "keypress" and mouse1click then
+        mouse1click()
+        return
+    end
     local s = getCam().ViewportSize
     VIM:SendMouseButtonEvent(s.X / 2, s.Y / 2, 0, true, game, 0)
     task.wait(0.05)
@@ -365,30 +379,49 @@ local function skillReady(tool, k)
     return (not ok) or res ~= false
 end
 
+local comboNote = "ready"
+
 local function runCombo()
-    for _, s in ipairs(comboSteps) do
-        if not (CFG.Farm and valid(target) and alive(char())) then return end
-        if s.wait then
-            task.wait(s.wait)
+    local pressed, far, cooling = 0, false, false
+    local missing = {}
+    for _, st in ipairs(comboSteps) do
+        if not (CFG.Farm and valid(target) and alive(char())) then break end
+        if st.wait then
+            task.wait(st.wait)
         else
-            local tool = findTool(s.cls)
+            local tool = findTool(st.cls)
             local tr = hrp(target.Character)
             local me = hrp(char())
-            if tool and tr and me then
+            if not tool then
+                missing[st.cls] = true
+            elseif tr and me then
                 local dist = (tr.Position - me.Position).Magnitude
-                if dist <= CFG.SkillRange and skillReady(tool, s.key) then
+                if dist > CFG.SkillRange then
+                    far = true
+                elseif not skillReady(tool, st.key) then
+                    cooling = true
+                else
                     equip(tool)
                     aimAt(tr)
-                    if s.key == "M1" then
+                    if st.key == "M1" then
                         click()
                     else
-                        pressKey(Enum.KeyCode[s.key], s.hold)
+                        pressKey(Enum.KeyCode[st.key], st.hold)
                     end
+                    pressed += 1
                     task.wait(CFG.ComboGap)
                 end
             end
         end
     end
+    local parts = { pressed .. " keys sent" }
+    if far then parts[#parts + 1] = "too far" end
+    if cooling then parts[#parts + 1] = "cooldown" end
+    local names = {}
+    for k in pairs(missing) do names[#names + 1] = k end
+    table.sort(names)
+    if #names > 0 then parts[#parts + 1] = "no " .. table.concat(names, "/") .. " tool" end
+    comboNote = table.concat(parts, ", ")
     task.wait(CFG.ComboPause)
 end
 
@@ -679,7 +712,7 @@ end
 
 local function fmtK(v)
     if v >= 1000000 then return string.format("%.1fM", v / 1e6) end
-    if v >= 1000 then return string.format("%dk", v / 1000) end
+    if v >= 1000 then return string.format("%dk", math.floor(v / 1000)) end
     return tostring(v)
 end
 
@@ -774,6 +807,7 @@ do
     slider(pCombo, "Gap between steps", "ComboGap", 0.02, 1, 0.02)
     slider(pCombo, "Default key hold", "HoldTime", 0.02, 1.5, 0.01)
     slider(pCombo, "Pause after combo", "ComboPause", 0.05, 2, 0.05)
+    cycle(pCombo, "Input method", "InputMode", { "VIM", "keypress" })
     toggle(pCombo, "Skip skills on cooldown (beta)", "CheckCooldown")
 end
 
@@ -792,15 +826,9 @@ end
 -- Player page
 do
     section(pPlayer, "movement")
-    toggle(pPlayer, "Speed boost", "Speed", function(on)
-        local h = hum(char())
-        if h and not on then h.WalkSpeed = 16 end
-    end)
-    slider(pPlayer, "Walk speed", "SpeedValue", 16, 200, 2)
-    toggle(pPlayer, "Jump boost", "Jump", function(on)
-        local h = hum(char())
-        if h and not on then h.JumpPower = 50 end
-    end)
+    toggle(pPlayer, "Speed boost", "Speed")
+    slider(pPlayer, "Speed (studs/s)", "SpeedValue", 20, 120, 2)
+    toggle(pPlayer, "Jump boost", "Jump")
     slider(pPlayer, "Jump power", "JumpValue", 50, 250, 5)
     toggle(pPlayer, "Infinite jump", "InfJump")
 
@@ -900,20 +928,31 @@ table.insert(conns, RunService.RenderStepped:Connect(function()
     end
 end))
 
-table.insert(conns, RunService.Heartbeat:Connect(function()
-    local h = hum(char())
-    if not h then return end
-    if CFG.Speed then h.WalkSpeed = CFG.SpeedValue end
-    if CFG.Jump then
-        h.UseJumpPower = true
-        h.JumpPower = CFG.JumpValue
+-- Speed: the game keeps resetting WalkSpeed, so push the character the extra distance ourselves.
+table.insert(conns, RunService.Heartbeat:Connect(function(dt)
+    local c = char()
+    local h, r = hum(c), hrp(c)
+    if not (h and r) then return end
+    if CFG.Speed and not CFG.Farm and h.MoveDirection.Magnitude > 0 then
+        local extra = math.max(CFG.SpeedValue - h.WalkSpeed, 0)
+        r.CFrame = r.CFrame + h.MoveDirection * extra * math.min(dt, 0.1)
     end
 end))
 
+-- Jump boost: set the launch velocity right after the game starts the jump.
 table.insert(conns, UIS.JumpRequest:Connect(function()
-    if CFG.InfJump then
-        local h = hum(char())
-        if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+    local c = char()
+    local h, r = hum(c), hrp(c)
+    if not (h and r) then return end
+    if CFG.InfJump then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+    if CFG.Jump and h.FloorMaterial ~= Enum.Material.Air then
+        task.delay(0.03, function()
+            local rr = hrp(char())
+            if rr then
+                local v = rr.AssemblyLinearVelocity
+                rr.AssemblyLinearVelocity = Vector3.new(v.X, CFG.JumpValue, v.Z)
+            end
+        end)
     end
 end))
 
@@ -1021,10 +1060,15 @@ task.spawn(function()
         end
         emptySince = nil
 
-        -- no-damage fallback: protected targets never lose health
+        local tr, me = hrp(target.Character), hrp(c)
+        if not (tr and me) then continue end
+        local dist = (tr.Position - me.Position).Magnitude
+
+        -- no-damage fallback: protected targets never lose health.
+        -- the clock only runs while we are close enough to actually hit them.
         local th = hum(target.Character)
         if th then
-            if lastHP == nil or th.Health < lastHP then lastDmgAt = os.clock() end
+            if dist > CFG.SkillRange or lastHP == nil or th.Health < lastHP then lastDmgAt = os.clock() end
             lastHP = th.Health
             if os.clock() - lastDmgAt > CFG.NoDamageTimeout then
                 blacklist[target] = os.clock() + 90
@@ -1034,16 +1078,17 @@ task.spawn(function()
             end
         end
 
-        local tr = hrp(target.Character)
-        if tr then
-            setTargetText(("%s  (Lv %d)"):format(target.Name, levelOf(target)))
-            setStatus("Fighting")
-            local behind = tr.CFrame * CFrame.new(0, CFG.HeightOffset, CFG.BehindOffset)
-            tweenTo(CFrame.new(behind.Position, tr.Position))
-            local cam = getCam()
-            cam.CFrame = CFrame.new(cam.CFrame.Position, tr.Position)
-            runCombo()
+        setTargetText(("%s  (Lv %d)"):format(target.Name, math.floor(levelOf(target))))
+        if dist > CFG.SkillRange then
+            setStatus(("Flying - %d studs away"):format(math.floor(dist)))
+        else
+            setStatus("Fighting - " .. comboNote)
         end
+        local behind = tr.CFrame * CFrame.new(0, CFG.HeightOffset, CFG.BehindOffset)
+        tweenTo(CFrame.new(behind.Position, tr.Position))
+        local cam = getCam()
+        cam.CFrame = CFrame.new(cam.CFrame.Position, tr.Position)
+        runCombo()
     end
 end)
 
@@ -1065,11 +1110,6 @@ local function cleanup()
     if activeTween then activeTween:Cancel() end
     for _, cn in ipairs(conns) do pcall(function() cn:Disconnect() end) end
     pcall(clearESP)
-    local h = hum(char())
-    if h then
-        if CFG.Speed then h.WalkSpeed = 16 end
-        if CFG.Jump then h.JumpPower = 50 end
-    end
     pcall(function() gui:Destroy() end)
 end
 
